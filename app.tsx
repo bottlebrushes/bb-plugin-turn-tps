@@ -5,7 +5,8 @@ import "./app.css";
 const TPS_ATTR = "data-bb-tps";
 const BADGE_CLASS = "bb-turn-tps-badge";
 const POLL_MS = 500;
-const REFRESH_INTERVAL_MS = 1500;
+const REFRESH_INTERVAL_MS = 5000;
+const MUTATION_COALESCE_MS = 250;
 
 interface TurnStat {
   turnId: string;
@@ -168,11 +169,21 @@ export default definePluginApp((app) => {
 
       refresh(true);
       const timer = window.setInterval(() => refresh(false), POLL_MS);
-      const observer = new MutationObserver(() => refresh(false));
+      // Streaming timelines mutate the DOM many times per second; coalesce so
+      // decorate() scans the document at most once per window, not per mutation.
+      let mutationTimer = 0;
+      const observer = new MutationObserver(() => {
+        if (mutationTimer) return;
+        mutationTimer = window.setTimeout(() => {
+          mutationTimer = 0;
+          refresh(false);
+        }, MUTATION_COALESCE_MS);
+      });
       observer.observe(document.body, { childList: true, subtree: true });
 
       return () => {
         window.clearInterval(timer);
+        window.clearTimeout(mutationTimer);
         observer.disconnect();
         clearDecorations();
       };

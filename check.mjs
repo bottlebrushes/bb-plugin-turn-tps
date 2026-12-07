@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
-import {createState,ingest,turnStats} from './stats.ts';
+import {createState,ingest,needsOmpTurns,readOmpSessionTurns,turnStats} from './stats.ts';
 const require=createRequire(import.meta.url);
 const ts=require('typescript');
 const state=createState();
@@ -91,7 +91,8 @@ try {
     event(5, 'turn/completed', 10000, 't2', { providerThreadId: 'mock_omp_pid' }),
     event(6, 'turn/started', 11000, 't3', { providerThreadId: 'mock_omp_pid' })
   ]);
-  const ompStats = turnStats(ompState, 'thr_omp');
+  assert.ok(needsOmpTurns(ompState), 'completed turns without usage need OMP turns');
+  const ompStats = turnStats(ompState, 'thr_omp', await readOmpSessionTurns('mock_omp_pid'));
   assert.equal(ompStats.length, 2, 'only completed turns are returned');
   assert.equal(ompStats[0].tokens, 50);
   assert.equal(ompStats[0].durationMs, 2000);
@@ -101,6 +102,16 @@ try {
   assert.equal(ompStats[1].durationMs, 3000);
   assert.equal(ompStats[1].tps, 50);
   assert.equal(ompStats[1].label, '50 tps');
+  // Appends are read incrementally; a line split across writes counts once, after it completes.
+  const appended = JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { output: 50 }, duration: 1000 } }) + '\n';
+  fs.appendFileSync(mockSessionFile, appended.slice(0, 20));
+  assert.equal((await readOmpSessionTurns('mock_omp_pid'))[1].outputTokens, 150, 'partial line is not counted');
+  fs.appendFileSync(mockSessionFile, appended.slice(20));
+  const grown = await readOmpSessionTurns('mock_omp_pid');
+  assert.deepEqual(grown, [{ outputTokens: 50, durationMs: 2000 }, { outputTokens: 200, durationMs: 4000 }]);
+  // A rewritten (shorter) file is re-read from the start.
+  fs.writeFileSync(mockSessionFile, mockLines.slice(0, 2).join('\n') + '\n');
+  assert.deepEqual(await readOmpSessionTurns('mock_omp_pid'), [{ outputTokens: 50, durationMs: 2000 }]);
 } finally {
   if (prevDir !== undefined) process.env.PI_CODING_AGENT_DIR = prevDir;
   else delete process.env.PI_CODING_AGENT_DIR;

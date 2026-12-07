@@ -1,6 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { createState, ingest, turnStats, type IngestState } from "./stats";
+import { createState, ingest, needsOmpTurns, readOmpSessionTurns, turnStats, type IngestState } from "./stats";
 
 const turnStatSchema = z.object({
   turnId: z.string(), threadId: z.string(), durationMs: z.number(),
@@ -35,7 +35,10 @@ export default async function plugin(bb: BbPluginApi) {
       });
       const previous = state.afterSeq;
       ingest(state, events);
-      if (events.length < PAGE_SIZE || state.afterSeq === previous) return turnStats(state, threadId);
+      if (events.length < PAGE_SIZE || state.afterSeq === previous) {
+        const ompTurns = needsOmpTurns(state) ? await readOmpSessionTurns(state.providerThreadId!) : null;
+        return turnStats(state, threadId, ompTurns);
+      }
     }
     return []; // Do not display partial-history accounting.
   }

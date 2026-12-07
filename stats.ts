@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 
 export interface UsageEvent {
   seq: number;
@@ -99,35 +100,40 @@ export function ingest(state: IngestState, events: UsageEvent[]): void {
   }
 }
 
+const SESSION_MISS_TTL_MS = 60_000;
+const READ_CHUNK_BYTES = 1 << 20;
 const sessionFileCache = new Map<string, string>();
+const sessionFileMisses = new Map<string, number>();
 
-export function getOmpSessionFile(providerThreadId: string): string | null {
-  const cached = sessionFileCache.get(providerThreadId);
-  if (cached && fs.existsSync(cached)) return cached;
-
-  const sessionsDir = process.env.PI_CODING_AGENT_DIR
+function ompSessionsDir(): string {
+  return process.env.PI_CODING_AGENT_DIR
     ? path.join(process.env.PI_CODING_AGENT_DIR, "sessions")
     : path.join(os.homedir(), ".omp", "agent", "sessions");
+}
 
-  if (!fs.existsSync(sessionsDir)) return null;
-
+// Session file names end in `_<providerThreadId>.jsonl`; misses are remembered
+// briefly so threads without an OMP session do not rescan every directory per poll.
+async function findOmpSessionFile(providerThreadId: string): Promise<string | null> {
+  const cached = sessionFileCache.get(providerThreadId);
+  if (cached) return cached;
+  if ((sessionFileMisses.get(providerThreadId) ?? 0) > Date.now()) return null;
+  const sessionsDir = ompSessionsDir();
   try {
-    const subdirs = fs.readdirSync(sessionsDir, { withFileTypes: true });
-    for (const dirent of subdirs) {
+    for (const dirent of await fs.promises.readdir(sessionsDir, { withFileTypes: true })) {
       if (!dirent.isDirectory()) continue;
       const subpath = path.join(sessionsDir, dirent.name);
-      const files = fs.readdirSync(subpath);
-      for (const file of files) {
-        if (file.endsWith(`_${providerThreadId}.jsonl`)) {
-          const resolved = path.join(subpath, file);
-          sessionFileCache.set(providerThreadId, resolved);
-          return resolved;
-        }
+      const file = (await fs.promises.readdir(subpath)).find((name) => name.endsWith(`_${providerThreadId}.jsonl`));
+      if (file) {
+        const resolved = path.join(subpath, file);
+        sessionFileCache.set(providerThreadId, resolved);
+        sessionFileMisses.delete(providerThreadId);
+        return resolved;
       }
     }
   } catch {
-    return null;
+    // Missing or unreadable sessions directory counts as a miss.
   }
+  sessionFileMisses.set(providerThreadId, Date.now() + SESSION_MISS_TTL_MS);
   return null;
 }
 
@@ -136,51 +142,117 @@ export interface OmpTurnStat {
   durationMs: number;
 }
 
-export function getOmpSessionTurns(providerThreadId: string): OmpTurnStat[] | null {
-  const sessionFile = getOmpSessionFile(providerThreadId);
-  if (!sessionFile) return null;
+// Incremental parse state for one append-only OMP session file. Each refresh
+// reads only bytes appended since the last one, in chunks, so the server's
+// event loop never parses a whole multi-hundred-MB session synchronously.
+interface OmpScan {
+  file: string;
+  ino: number;
+  offset: number;
+  decoder: StringDecoder;
+  remainder: string;
+  turns: OmpTurnStat[];
+  current: OmpTurnStat | null;
+  pending: Promise<OmpTurnStat[] | null> | null;
+}
 
+const ompScans = new Map<string, OmpScan>();
+
+function resetScan(scan: OmpScan, ino: number): void {
+  scan.ino = ino;
+  scan.offset = 0;
+  scan.decoder = new StringDecoder("utf8");
+  scan.remainder = "";
+  scan.turns = [];
+  scan.current = null;
+}
+
+function ingestOmpLine(scan: OmpScan, line: string): void {
+  if (!line.includes('"type":"message"')) return;
+  let entry: unknown;
   try {
-    const content = fs.readFileSync(sessionFile, "utf8");
-    const turns: OmpTurnStat[] = [];
-    let currentTurn: OmpTurnStat | null = null;
-    const lines = content.split("\n");
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line) as unknown;
-        if (!entry || typeof entry !== "object" || !("type" in entry) || entry.type !== "message") continue;
-        if (!("message" in entry) || !entry.message || typeof entry.message !== "object") continue;
-        const msg = entry.message;
-        if (!("role" in msg) || typeof msg.role !== "string") continue;
+    entry = JSON.parse(line);
+  } catch {
+    return; // Ignore invalid lines.
+  }
+  if (!entry || typeof entry !== "object" || !("type" in entry) || entry.type !== "message") return;
+  if (!("message" in entry) || !entry.message || typeof entry.message !== "object") return;
+  const msg = entry.message;
+  if (!("role" in msg) || typeof msg.role !== "string") return;
 
-        if (msg.role === "user") {
-          if (currentTurn !== null) turns.push(currentTurn);
-          currentTurn = { outputTokens: 0, durationMs: 0 };
-        } else if (msg.role === "assistant" && currentTurn !== null) {
-          if ("usage" in msg && msg.usage && typeof msg.usage === "object" && "output" in msg.usage) {
-            const out = msg.usage.output;
-            if (typeof out === "number" && Number.isFinite(out) && out > 0) {
-              currentTurn.outputTokens += out;
-            }
-          }
-          if ("duration" in msg && typeof msg.duration === "number" && Number.isFinite(msg.duration) && msg.duration > 0) {
-            currentTurn.durationMs += msg.duration;
-          }
-        }
-      } catch {
-        // Ignore partial/invalid line
+  if (msg.role === "user") {
+    if (scan.current !== null) scan.turns.push(scan.current);
+    scan.current = { outputTokens: 0, durationMs: 0 };
+  } else if (msg.role === "assistant" && scan.current !== null) {
+    if ("usage" in msg && msg.usage && typeof msg.usage === "object" && "output" in msg.usage) {
+      const out = msg.usage.output;
+      if (typeof out === "number" && Number.isFinite(out) && out > 0) {
+        scan.current.outputTokens += out;
       }
     }
-    if (currentTurn !== null) turns.push(currentTurn);
-    return turns;
-  } catch {
-    return null;
+    if ("duration" in msg && typeof msg.duration === "number" && Number.isFinite(msg.duration) && msg.duration > 0) {
+      scan.current.durationMs += msg.duration;
+    }
   }
 }
 
-export function turnStats(state: IngestState, threadId: string): CalculatedTurnStat[] {
-  const ompTurns = state.providerThreadId ? getOmpSessionTurns(state.providerThreadId) : null;
+async function advanceScan(scan: OmpScan): Promise<OmpTurnStat[]> {
+  const handle = await fs.promises.open(scan.file, "r");
+  try {
+    const { size, ino } = await handle.stat();
+    if (ino !== scan.ino || size < scan.offset) resetScan(scan, ino);
+    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    while (scan.offset < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(READ_CHUNK_BYTES, size - scan.offset), scan.offset);
+      if (bytesRead === 0) break;
+      scan.offset += bytesRead;
+      const text = scan.decoder.write(buffer.subarray(0, bytesRead));
+      const lastNewline = text.lastIndexOf("\n");
+      if (lastNewline === -1) {
+        scan.remainder += text;
+        continue;
+      }
+      const complete = scan.remainder + text.slice(0, lastNewline);
+      scan.remainder = text.slice(lastNewline + 1);
+      for (const line of complete.split("\n")) ingestOmpLine(scan, line);
+    }
+  } finally {
+    await handle.close();
+  }
+  return scan.current !== null ? [...scan.turns, scan.current] : scan.turns;
+}
+
+export async function readOmpSessionTurns(providerThreadId: string): Promise<OmpTurnStat[] | null> {
+  const file = await findOmpSessionFile(providerThreadId);
+  if (!file) return null;
+  let scan = ompScans.get(providerThreadId);
+  if (!scan || scan.file !== file) {
+    scan = { file, ino: -1, offset: 0, decoder: new StringDecoder("utf8"), remainder: "", turns: [], current: null, pending: null };
+    ompScans.set(providerThreadId, scan);
+  }
+  if (scan.pending) return scan.pending;
+  const active = scan;
+  active.pending = advanceScan(active)
+    .catch(() => {
+      sessionFileCache.delete(providerThreadId);
+      ompScans.delete(providerThreadId);
+      return null;
+    })
+    .finally(() => { active.pending = null; });
+  return active.pending;
+}
+
+// OMP turns are matched by position, so they are only needed when some
+// completed turn has no provider-reported usage.
+export function needsOmpTurns(state: IngestState): boolean {
+  if (state.providerThreadId === undefined) return false;
+  for (const turn of state.turns.values()) {
+    if (turn.completedAt !== undefined && !turn.hasUsage) return true;
+  }
+  return false;
+}
+
+export function turnStats(state: IngestState, threadId: string, ompTurns: OmpTurnStat[] | null = null): CalculatedTurnStat[] {
   const turnEntries = Array.from(state.turns.entries());
 
   return turnEntries.map(([turnId, turn], turnIndex) => {
