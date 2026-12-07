@@ -4,7 +4,7 @@ import "./app.css";
 
 const TPS_ATTR = "data-bb-tps";
 const BADGE_CLASS = "bb-turn-tps-badge";
-const POLL_MS = 500;
+const POLL_MS = 2000;
 const REFRESH_INTERVAL_MS = 5000;
 const MUTATION_COALESCE_MS = 250;
 
@@ -21,7 +21,7 @@ interface TurnStat {
 }
 
 type RpcEnvelope =
-  | { ok: true; result: { turns: TurnStat[] } }
+  | { ok: true; result: { version: string; unchanged: boolean; turns: TurnStat[] } }
   | { ok: false; error?: { message?: string } };
 
 function threadIdFromPath(pathname = window.location.pathname): string | null {
@@ -104,6 +104,8 @@ export default definePluginApp((app) => {
       let inFlight: Promise<void> | null = null;
       let lastRefreshAt = 0;
       let lastThreadKey = "";
+      /** Digest of the result `stats` holds, for the current thread key. */
+      let version: string | undefined;
 
       const load = async (threadIds: string[], threadKey: string) => {
         try {
@@ -112,13 +114,15 @@ export default definePluginApp((app) => {
             {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ threadIds }),
+              body: JSON.stringify({ threadIds, version }),
               signal,
             },
           );
           if (!response.ok) return;
           const envelope = (await response.json()) as RpcEnvelope;
           if (!envelope.ok || signal.aborted || threadKey !== visibleThreadIds().sort().join(",")) return;
+          version = envelope.result.version;
+          if (envelope.result.unchanged) return;
 
           stats.clear();
           for (const turn of envelope.result.turns) {
@@ -143,6 +147,7 @@ export default definePluginApp((app) => {
         const threadKey = threadIds.slice().sort().join(",");
         if (threadKey !== lastThreadKey) {
           stats.clear();
+          version = undefined;
           clearDecorations();
         }
         const stale =

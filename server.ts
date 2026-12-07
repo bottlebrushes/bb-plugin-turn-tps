@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createState, ingest, needsOmpTurns, readOmpSessionTurns, turnStats, type IngestState } from "./stats";
@@ -10,8 +11,10 @@ const turnStatSchema = z.object({
 export type TurnStat = z.infer<typeof turnStatSchema>;
 export const rpcContract = defineRpcContract({
   turnStats: {
-    input: z.object({ threadIds: z.array(z.string().min(1)).min(1).max(10) }),
-    output: z.object({ turns: z.array(turnStatSchema) }),
+    // `version` is the digest of the last result the client holds; an equal
+    // result comes back as `unchanged` with no turns, so idle polls stay tiny.
+    input: z.object({ threadIds: z.array(z.string().min(1)).min(1).max(10), version: z.string().optional() }),
+    output: z.object({ version: z.string(), unchanged: z.boolean(), turns: z.array(turnStatSchema) }),
   },
 });
 
@@ -43,7 +46,7 @@ export default async function plugin(bb: BbPluginApi) {
     return []; // Do not display partial-history accounting.
   }
   bb.rpc.register(rpcContract, {
-    async turnStats({ threadIds }) {
+    async turnStats({ threadIds, version: clientVersion }) {
       const results = await Promise.all([...new Set(threadIds)].map((threadId) => {
         let request = pending.get(threadId);
         if (!request) {
@@ -55,7 +58,9 @@ export default async function plugin(bb: BbPluginApi) {
         }
         return request;
       }));
-      return { turns: results.flat() };
+      const turns = results.flat();
+      const version = createHash("sha1").update(JSON.stringify(turns)).digest("base64url");
+      return version === clientVersion ? { version, unchanged: true, turns: [] } : { version, unchanged: false, turns };
     },
   });
 }
