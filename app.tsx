@@ -48,7 +48,9 @@ function visibleThreadIds(): string[] {
 
 function findTurnButtons(): HTMLButtonElement[] {
   const buttons: HTMLButtonElement[] = [];
-  document.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
+  // Turn summaries live in timeline rows; scanning every button of the page (the sidebar has thousands) read each
+  // one's text on every refresh.
+  document.querySelectorAll<HTMLButtonElement>("[data-timeline-row-id] button").forEach((btn) => {
     const text = btn.textContent?.trim() || "";
     if (/^(Worked for\s+\S+|Working)/.test(text)) {
       buttons.push(btn);
@@ -177,8 +179,11 @@ export default definePluginApp((app) => {
       // Streaming timelines mutate the DOM many times per second; coalesce so
       // decorate() scans the document at most once per window, not per mutation.
       let mutationTimer = 0;
-      const observer = new MutationObserver(() => {
-        if (mutationTimer) return;
+      // Only changes in the thread panes (main) can add turns; the sidebar changes constantly.
+      const inMain = (record: MutationRecord) =>
+        (record.target instanceof Element ? record.target : record.target.parentElement)?.closest("main") != null;
+      const observer = new MutationObserver((records) => {
+        if (mutationTimer || !records.some(inMain)) return;
         mutationTimer = window.setTimeout(() => {
           mutationTimer = 0;
           refresh(false);
